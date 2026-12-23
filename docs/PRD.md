@@ -194,11 +194,34 @@
 | F19 | 更多数据源 | X、Reddit 等（见风险 R01） |
 | F20 | PWA 离线 | 弱网可读缓存内容 |
 
+### 6.4 AI 阅读（v0.2 新增）
+
+| 编号 | 功能 | 说明 | 验收标准 |
+| --- | --- | --- | --- |
+| F21 | 事件长文 | 把同一事件的多家报道写成一篇 700–1100 字的中文文章，默认在详情页直接阅读 | 长文只含材料里的事实，读完不必跳原文 |
+| F22 | 要点与分歧 | 长文旁边列出 3–5 条要点；各家对同一处事实说法不一致时并列出来 | 无分歧时不硬造分歧 |
+| F23 | 每日简报 | 每天挑 5–7 件事写成 350–550 字简报，放在首页顶部 | 简报不是事件目录，一段最多讲三件事 |
+| F24 | 按需生成 | 打开还没有长文的事件时自动生成，带每日额度与同事件去重 | 单次生成不超过 60 秒，失败可重试 |
+
+写作文风不写死在代码里，规则放在 `app/prompts/*.md`，改文件即可调教，不需要改业务逻辑。
+
+### 6.5 追踪、追问与核查（v0.3 新增）
+
+| 编号 | 功能 | 说明 | 验收标准 |
+| --- | --- | --- | --- |
+| F25 | 事件追踪 | 新报道并回事件时记一次更新，详情页给时间线；创建 6 小时后仍有新报道标「进行中」，7 天无更新自动结束 | 一次管道一批只记一条，序号连续；首页与详情页次数一致 |
+| F26 | 追问这件事 | 详情页围绕事件原文问答，答案带 `[S1]` 角标，点回原文；材料里没有就直说 | 不答材料外内容；引用编号都能对应到文章；IP 限流生效 |
+| F27 | 句级引用与核查 | 长文逐句对回原文，分「有直接依据 / 部分依据 / 没找到依据」三档，点句看证据 | 证据必须是原文子串；长文重写后旧核查失效 |
+
+三个功能共用 `app/evidence.py` 的分句、句库、召回和引文校验。
+
 ---
 
 ## 7. 核心流程
 
 ### 7.1 采集与处理（后台，每日定时）
+
+每日任务除抓取、抽取、去重、聚类、摘要外，还会给最近若干个事件补写长文、重写有新报道的 stale 长文、生成当天简报，并结束长期没有新报道的事件（F21、F23、F25）。
 
 ```
 cron 触发
@@ -261,12 +284,25 @@ Article(id, topic_id, source_id, title, url, url_hash, author,
         content, content_length, published_at, fetched_at,
         simhash, search_text, status)
 
-Event(id, topic_id, title, summary, first_seen_at, last_seen_at,
-      article_count, source_count, status)
+Event(id, topic_id, title, summary, summary_source, first_seen_at, last_seen_at,
+      article_count, source_count, status,
+      story, story_source, story_points, story_disagreements, story_meta, story_at,
+      tracking_state, update_count, last_update_at, story_stale)
 
 ArticleEvent(article_id, event_id, similarity)
 
 FetchLog(id, source_id, started_at, finished_at, new_count, dup_count, error)
+
+Digest(id, day, text, model, event_count, meta, created_at)
+
+EventUpdate(id, event_id, seq, kind, occurred_at, article_ids_json,
+            headline, points_json, meta_json, created_at)
+
+StoryClaim(id, event_id, ordinal, start, end, text, status,
+           evidence_json, method, story_at, created_at)
+
+AskLog(id, event_id, question, answer, citations_json, unanswered,
+       tokens_in, tokens_out, ip_hash, created_at)
 ```
 
 **关键字段说明**
@@ -278,6 +314,13 @@ FetchLog(id, source_id, started_at, finished_at, new_count, dup_count, error)
 | `search_text` | jieba 预分词结果，供 FTS5 索引 |
 | `similarity` | 文章与事件中心的相似度，详情页展示 |
 | `source_count` | 事件涉及来源数，时间线卡片上的"3 家媒体报道" |
+| `story` | AI 长文正文，段落之间空行 |
+| `story_points` / `story_disagreements` | 要点与分歧，JSON 文本，前端直接渲染 |
+| `story_meta` | 长文的 token、花费与取材来源 |
+| `Digest.day` | 本地日期，一天一条，唯一 |
+| `EventUpdate.seq` | 事件内更新序号，从 1 开始，只增不减 |
+| `StoryClaim.story_at` | 生成核查时对应的长文时间；对不上就整体失效 |
+| `StoryClaim.evidence_json` | 原文真实句子，后端按编号取，模型不写引文 |
 
 **本地状态（不入库）**
 

@@ -21,11 +21,33 @@ ssh user@your-server 'cd ~/onefold && ONEFOLD_DOMAIN=your.domain ./scripts/provi
 | --- | --- | --- |
 | 系统 | Ubuntu 22.04+ / Debian 12+ | 其它发行版要改 apt 命令 |
 | Python | 3.11+ | 3.12 最稳 |
-| 内存 | 1G | 抓取时峰值 300M 左右 |
-| 磁盘 | 10G | 主要是 venv 和依赖 |
+| 内存 | 2G | 1G 能跑，但抓取、长文、核查同时跑时没有余量；2G 是当前推荐值 |
+| 磁盘 | 20G | venv 和依赖约 500M，数据库每天新增 0.5–1M |
 | 软件 | nginx + systemd | `provision.sh` 会装 |
 
 不需要 Docker，不需要 Node（前端在本地构建好再推上去）。
+
+## 2 核 2G 够不够
+
+够。当前项目的重活几乎都在外部 DeepSeek API，机器只做抓取、分词、SQLite 和网页。
+
+| 进程 | 常驻内存 |
+| --- | --- |
+| 系统 + sshd | 150–300M |
+| Nginx | 10–20M |
+| uvicorn（单 worker） | 200–300M（导入 jieba/trafilatura 后本机实测峰值约 150M） |
+| 每日管道（独立进程） | 200–350M |
+| 抓取时解析大页面 | 临时 +100–200M |
+
+空闲时约 400–500M，抓取峰值约 800M–1G，2G 留有一倍余量。数据库现在只有 1.9M，按每天 200 篇、每篇 3K 估算，一年约 0.3–0.5G。
+
+三个注意点：
+
+1. **uvicorn 只开一个 worker**。SQLite 是单写，追问限流和生成中的事件集合也存在进程内，多 worker 会失效。`provision.sh` 默认就是单 worker。
+2. **每日任务和手动批量错开**。`daily` 和 `claims` 同时跑会争 CPU 和 SQLite 写锁；`daily` 默认 `--story-limit 8`，2G 机器建议改成 3–5。
+3. **加 2G swap**。不是必须，但抓取异常大页面或模型超时重试时，swap 能兜住一次内存尖峰，避免 OOM 杀进程。
+
+如果预算允许，2 核 4G 更从容；2C2G 对个人站和毕设演示完全够用。
 
 ## 架构
 

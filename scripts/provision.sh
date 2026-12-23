@@ -105,7 +105,9 @@ server {
         proxy_pass http://127.0.0.1:8000;
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
-        proxy_read_timeout 60s;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        # 追问是同步调用模型，可能接近 90 秒
+        proxy_read_timeout 180s;
     }
 
     location / {

@@ -1,3 +1,4 @@
+import { Link, useLocation } from "react-router-dom";
 import { fullDate } from "../time";
 
 type Props = {
@@ -8,16 +9,17 @@ type Props = {
 };
 
 export default function TopBar({ topics, active, onTopic, onOpenSearch }: Props) {
+  const { pathname } = useLocation();
   return (
     <header className="topbar">
       <div className="topbar-in">
-        <a className="brand" href="/">
+        <Link className="brand" to="/">
           <span className="brand-cn">归一</span>
           <span className="brand-en">Onefold</span>
-        </a>
+        </Link>
 
         <nav className="nav">
-          <a className={active === "" ? "on" : ""} onClick={() => onTopic("")} role="button">
+          <a className={pathname === "/" && active === "" ? "on" : ""} onClick={() => onTopic("")} role="button">
             今日
           </a>
           {topics.map((t) => (
@@ -30,8 +32,17 @@ export default function TopBar({ topics, active, onTopic, onOpenSearch }: Props)
               {t.name}
             </a>
           ))}
-          <a href="/about" className={window.location.pathname === "/about" ? "on" : ""}>
+          <Link to="/trends" className={pathname === "/trends" ? "on" : ""}>
+            风向
+          </Link>
+          <Link to="/radar" className={pathname === "/radar" ? "on" : ""}>
+            信源
+          </Link>
+          <Link to="/about" className={pathname === "/about" ? "on" : ""}>
             关于
+          </Link>
+          <a href="/feed.xml" target="_blank" rel="noopener noreferrer" title="RSS 订阅">
+            RSS
           </a>
         </nav>
 

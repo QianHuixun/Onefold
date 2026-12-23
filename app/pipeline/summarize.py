@@ -8,17 +8,10 @@ from __future__ import annotations
 
 import re
 
-import httpx
 from sqlmodel import Session, select
 
-from ..config import (
-    LLM_API_KEY,
-    LLM_BASE_URL,
-    LLM_MODEL,
-    LLM_PRICE_IN,
-    LLM_PRICE_OUT,
-    LLM_TIMEOUT,
-)
+from .. import llm
+from ..config import LLM_MODEL
 from ..models import Article, ArticleEvent, Event
 
 SYSTEM_PROMPT = (
@@ -30,6 +23,8 @@ SYSTEM_PROMPT = (
 )
 
 _SENTENCE = re.compile(r"[^。！？!?]+[。！？!?]?")
+
+estimate_cost = llm.estimate_cost
 
 
 def _extractive(session: Session, event: Event) -> str:
@@ -49,35 +44,6 @@ def _extractive(session: Session, event: Event) -> str:
 
 def _material(articles: list[Article]) -> str:
     return "\n\n".join(f"【{a.title}】\n{(a.content or '')[:700]}" for a in articles[:6])
-
-
-def _call_llm(material: str) -> tuple[str, dict[str, int]]:
-    resp = httpx.post(
-        f"{LLM_BASE_URL.rstrip('/')}/chat/completions",
-        headers={"Authorization": f"Bearer {LLM_API_KEY}", "Content-Type": "application/json"},
-        json={
-            "model": LLM_MODEL,
-            "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": material},
-            ],
-            "temperature": 0.2,
-            "max_tokens": 150,
-        },
-        timeout=LLM_TIMEOUT,
-    )
-    resp.raise_for_status()
-    payload = resp.json()
-    text = payload["choices"][0]["message"]["content"].strip().strip("“”\"'")
-    usage = payload.get("usage", {}) or {}
-    return text, {
-        "in": int(usage.get("prompt_tokens", 0)),
-        "out": int(usage.get("completion_tokens", 0)),
-    }
-
-
-def estimate_cost(tokens_in: int, tokens_out: int) -> float:
-    return tokens_in / 1e6 * LLM_PRICE_IN + tokens_out / 1e6 * LLM_PRICE_OUT
 
 
 def summarize_pending(session: Session, force: bool = False) -> dict[str, float]:
@@ -101,9 +67,17 @@ def summarize_pending(session: Session, force: bool = False) -> dict[str, float]
             continue
 
         text, source = "", "extractive"
-        if LLM_API_KEY:
+        if llm.available():
             try:
-                text, usage = _call_llm(_material(articles))
+                text, usage = llm.chat(
+                    [
+                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "user", "content": _material(articles)},
+                    ],
+                    temperature=0.2,
+                    max_tokens=150,
+                )
+                text = text.strip().strip("“”\"'")
                 source = LLM_MODEL
                 stats["tokens_in"] += usage["in"]
                 stats["tokens_out"] += usage["out"]

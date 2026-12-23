@@ -104,7 +104,7 @@ def _llm_same_event(a: Article, b: Article) -> bool | None:
         return None
 
 
-def cluster_pending(session: Session) -> dict[str, int]:
+def cluster_pending(session: Session) -> dict:
     assigned = {int(x) for x in session.exec(select(ArticleEvent.article_id)).all()}
 
     articles = list(session.exec(select(Article).where(Article.status == "ok")).all())
@@ -117,6 +117,7 @@ def cluster_pending(session: Session) -> dict[str, int]:
     topics = {t.id: t for t in session.exec(select(Topic)).all()}
     stats = {"clustered": 0, "new_events": 0, "joined": 0, "llm_checked": 0, "llm_joined": 0}
     touched: set[int] = set()
+    joins: dict[int, list[int]] = {}
 
     for article in pending:
         topic = topics.get(article.topic_id)
@@ -173,6 +174,7 @@ def cluster_pending(session: Session) -> dict[str, int]:
             )
             stats["joined"] += 1
             touched.add(best_event.id)
+            joins.setdefault(best_event.id, []).append(article.id)
         else:
             event = Event(
                 topic_id=article.topic_id,
@@ -207,5 +209,9 @@ def cluster_pending(session: Session) -> dict[str, int]:
         session.add(event)
 
     session.commit()
+
+    from .tracking import record_updates
+
+    stats["updates"] = record_updates(session, joins)
     stats["touched_events"] = len(touched)
     return stats

@@ -391,7 +391,8 @@ def cmd_export(args: argparse.Namespace) -> None:
     """把数据库导出成静态 JSON，供 GitHub Pages 这类纯静态托管使用。"""
     import json
 
-    from .models import ArticleEvent
+    from .models import ArticleEvent, EventUpdate, StoryClaim
+    from .pipeline.digest import latest_digest
 
     out = Path(args.out)
     (out / "events").mkdir(parents=True, exist_ok=True)
@@ -417,6 +418,33 @@ def cmd_export(args: argparse.Namespace) -> None:
         for link, article, sim in article_rows:
             by_event.setdefault(link.event_id, []).append((article, sim))
 
+        def safe_json(raw: str, fallback: object) -> object:
+            try:
+                return json.loads(raw) if raw else fallback
+            except ValueError:
+                return fallback
+
+
+        claims_by_event: dict[int, list[StoryClaim]] = {}
+        for row in session.exec(select(StoryClaim).order_by(StoryClaim.event_id, StoryClaim.ordinal)).all():
+            claims_by_event.setdefault(row.event_id, []).append(row)
+
+        updates_by_event: dict[int, list[dict]] = {}
+        for row in session.exec(
+            select(EventUpdate).order_by(EventUpdate.event_id, EventUpdate.seq.desc())
+        ).all():
+            updates_by_event.setdefault(row.event_id, []).append(
+                {
+                    "seq": row.seq,
+                    "at": row.occurred_at.isoformat(),
+                    "kind": row.kind,
+                    "headline": row.headline,
+                    "points": safe_json(row.points_json, []),
+                    "article_ids": safe_json(row.article_ids_json, []),
+                    "created_at": row.created_at.isoformat(),
+                }
+            )
+
         def event_out(e: Event) -> dict:
             topic = topic_by_id.get(e.topic_id)
             articles = by_event.get(e.id, [])
@@ -437,6 +465,11 @@ def cmd_export(args: argparse.Namespace) -> None:
                 "article_count": e.article_count,
                 "source_count": e.source_count,
                 "sources": names,
+                "has_story": bool(e.story),
+                "tracking_state": e.tracking_state,
+                "update_count": e.update_count,
+                "last_update_at": e.last_update_at.isoformat() if e.last_update_at else None,
+                "story_stale": e.story_stale,
             }
 
         items = [event_out(e) for e in events]
@@ -456,6 +489,44 @@ def cmd_export(args: argparse.Namespace) -> None:
                 }
                 for a, sim in by_event.get(e.id, [])
             ]
+            detail["story"] = (
+                {
+                    "body": e.story,
+                    "model": e.story_source,
+                    "points": safe_json(e.story_points, []),
+                    "disagreements": safe_json(e.story_disagreements, []),
+                    "generated_at": e.story_at.isoformat() if e.story_at else None,
+                    "reading_minutes": max(1, round(len(e.story) / 400)),
+                    "meta": safe_json(e.story_meta, {}),
+                }
+                if e.story
+                else None
+            )
+            detail["updates"] = updates_by_event.get(e.id, [])
+
+            claim_rows = claims_by_event.get(e.id, [])
+            if claim_rows and e.story_at and claim_rows[0].story_at == e.story_at:
+                summary = {"total": len(claim_rows)}
+                for row in claim_rows:
+                    summary[row.status] = summary.get(row.status, 0) + 1
+                detail["claims"] = {
+                    "state": "ready",
+                    "story_at": e.story_at.isoformat(),
+                    "summary": summary,
+                    "claims": [
+                        {
+                            "ordinal": row.ordinal,
+                            "start": row.start,
+                            "end": row.end,
+                            "text": row.text,
+                            "status": row.status,
+                            "evidence": safe_json(row.evidence_json, []),
+                        }
+                        for row in claim_rows
+                    ],
+                }
+            else:
+                detail["claims"] = None
             dump(f"events/{e.id}.json", detail)
 
         dump("topics.json", [{"slug": t.slug, "name": t.name} for t in topics])
@@ -464,6 +535,21 @@ def cmd_export(args: argparse.Namespace) -> None:
         total_articles = int(session.exec(select(func.count()).select_from(Article)).one())
         enabled_sources = len([1 for s in session.exec(select(Source)).all() if s.enabled])
         updated = session.exec(select(func.max(Event.last_seen_at))).one()
+
+        digest = latest_digest(session)
+        dump(
+            "digest.json",
+            {
+                "day": digest.day,
+                "text": digest.text,
+                "model": digest.model,
+                "event_count": digest.event_count,
+                "created_at": digest.created_at.isoformat(),
+            }
+            if digest
+            else None,
+        )
+
         dump(
             "stats.json",
             {
@@ -588,9 +674,68 @@ def cmd_fetch(args: argparse.Namespace) -> None:
         _run_fetch(session, args.limit)
 
 
+def cmd_story(args: argparse.Namespace) -> None:
+    from .pipeline.story import generate_pending
+
+    init_db()
+    with Session(engine) as session:
+        stats = generate_pending(
+            session,
+            limit=args.limit,
+            force=args.force,
+            workers=args.workers,
+            stale_only=args.stale,
+        )
+        print(
+            f"长文 {int(stats['events'])} 条：成功 {int(stats['ok'])}，失败 {int(stats['failed'])}，"
+            f"跳过 {int(stats['skipped'])}；tokens 入 {int(stats['tokens_in'])} / "
+            f"出 {int(stats['tokens_out'])}，估算花费 ¥{stats['cost']}"
+        )
+
+
+def cmd_digest(args: argparse.Namespace) -> None:
+    from .pipeline.digest import generate_digest
+
+    init_db()
+    with Session(engine) as session:
+        result = generate_digest(session, args.day, force=args.force)
+        print(f"简报：{result}")
+
+
+def cmd_claims(args: argparse.Namespace) -> None:
+    from .pipeline.claims import generate_pending
+
+    init_db()
+    with Session(engine) as session:
+        stats = generate_pending(session, limit=args.limit, force=args.force, workers=args.workers)
+        print(
+            f"核查 {int(stats['events'])} 条：成功 {int(stats['ok'])}，失败 {int(stats['failed'])}，"
+            f"跳过 {int(stats['skipped'])}，估算花费 ¥{stats['cost']}"
+        )
+
+
+def cmd_tracking_backfill(_: argparse.Namespace) -> None:
+    from .pipeline.tracking import backfill
+
+    init_db()
+    with Session(engine) as session:
+        print(f"事件追踪回填：{backfill(session)}")
+
+
+def cmd_tracking_close(_: argparse.Namespace) -> None:
+    from .pipeline.tracking import close_stale
+
+    init_db()
+    with Session(engine) as session:
+        print(f"结束 {close_stale(session)} 个长期没有新报道的事件")
+
+
 def cmd_daily(args: argparse.Namespace) -> None:
-    """定时任务入口：抓取 → 抽取 → 去重 → 聚类 → 摘要，一次跑完。"""
+    """定时任务入口：抓取 → 抽取 → 去重 → 聚类 → 摘要 → 长文 → 简报，一次跑完。"""
     from .pipeline import cluster_pending, dedup_pending, extract_pending, summarize_pending
+    from .pipeline.digest import generate_digest
+    from .pipeline.story import generate_pending as story_pending
+    from .pipeline.tracking import close_stale
 
     started = time.time()
     init_db()
@@ -602,6 +747,14 @@ def cmd_daily(args: argparse.Namespace) -> None:
         dedup_stats = dedup_pending(session)
         cluster_stats = cluster_pending(session)
         summary_stats = summarize_pending(session)
+        story_stats = (
+            story_pending(session, limit=args.story_limit, workers=args.story_workers)
+            if args.story_limit
+            else None
+        )
+        digest_result = generate_digest(session)
+        stale_stats = story_pending(session, limit=5, workers=2, stale_only=True)
+        closed_count = close_stale(session)
 
     elapsed = time.time() - started
     print(
@@ -615,6 +768,15 @@ def cmd_daily(args: argparse.Namespace) -> None:
         f"摘要 {int(summary_stats['events'])} 条：模型 {int(summary_stats['llm'])}，"
         f"抽取 {int(summary_stats['extractive'])}，花费 ¥{summary_stats['cost']}"
     )
+    if story_stats:
+        print(
+            f"长文 {int(story_stats['events'])} 条：成功 {int(story_stats['ok'])}，"
+            f"失败 {int(story_stats['failed'])}，花费 ¥{story_stats['cost']}"
+        )
+    print(f"简报：{digest_result}")
+    if stale_stats["events"]:
+        print(f"长文补更新：{stale_stats['events']} 条，花费 ¥{stale_stats['cost']}")
+    print(f"结束追踪：{closed_count} 个事件")
     print(f"完成，用时 {elapsed:.1f}s")
 
 
@@ -676,6 +838,25 @@ def cmd_pipeline(args: argparse.Namespace) -> None:
         print("文章去重:", dedup_pending(session))
         print("事件聚类:", cluster_pending(session))
         print("生成摘要:", summarize_pending(session))
+        from .pipeline.entities import extract_pending
+
+        print("抽取实体:", extract_pending(session, limit=args.limit))
+
+
+def cmd_entities(args: argparse.Namespace) -> None:
+    from .pipeline.entities import extract_pending
+
+    init_db()
+    with Session(engine) as session:
+        print("实体抽取:", extract_pending(session, limit=args.limit, force=args.force))
+
+
+def cmd_weekly(args: argparse.Namespace) -> None:
+    from .pipeline.weekly import generate_weekly
+
+    init_db()
+    with Session(engine) as session:
+        print("每周风向:", generate_weekly(session, week=args.week, force=args.force))
 
 
 def main() -> None:
@@ -693,6 +874,40 @@ def main() -> None:
     summ = sub.add_parser("summarize", help="给事件生成一句话摘要")
     summ.add_argument("--force", action="store_true", help="重写全部事件的摘要")
     summ.set_defaults(func=cmd_summarize)
+
+    story = sub.add_parser("story", help="给事件写 AI 长文（多源综述 + 要点 + 分歧）")
+    story.add_argument("--limit", type=int, default=10, help="这轮最多写多少篇")
+    story.add_argument("--force", action="store_true", help="已有长文也重写")
+    story.add_argument("--workers", type=int, default=3, help="并发调用模型的数量")
+    story.add_argument("--stale", action="store_true", help="只重写有新报道、长文待更新的事件")
+    story.set_defaults(func=cmd_story)
+
+    digest = sub.add_parser("digest", help="生成每日简报")
+    digest.add_argument("--day", default=None, help="YYYY-MM-DD，默认取最近有事件的一天")
+    digest.add_argument("--force", action="store_true", help="已有简报也重写")
+    digest.set_defaults(func=cmd_digest)
+
+    ent = sub.add_parser("entities", help="为事件抽取核心实体（Storylines）")
+    ent.add_argument("--limit", type=int, default=30)
+    ent.add_argument("--force", action="store_true")
+    ent.set_defaults(func=cmd_entities)
+
+    wk = sub.add_parser("weekly", help="生成每周风向简报")
+    wk.add_argument("--week", default=None, help="YYYY-Www，默认本周")
+    wk.add_argument("--force", action="store_true")
+    wk.set_defaults(func=cmd_weekly)
+
+    claims = sub.add_parser("claims", help="给已有长文做句级核查")
+    claims.add_argument("--limit", type=int, default=5)
+    claims.add_argument("--force", action="store_true", help="已有核查也重做")
+    claims.add_argument("--workers", type=int, default=2)
+    claims.set_defaults(func=cmd_claims)
+
+    tb = sub.add_parser("tracking-backfill", help="用历史文章补事件更新记录")
+    tb.set_defaults(func=cmd_tracking_backfill)
+
+    tc = sub.add_parser("tracking-close", help="结束长期没有新报道的进行中事件")
+    tc.set_defaults(func=cmd_tracking_close)
 
     pipe = sub.add_parser("pipeline", help="抽取 → 去重 → 聚类 → 摘要")
     pipe.add_argument("--limit", type=int, default=60, help="每轮最多处理多少篇")
@@ -728,9 +943,11 @@ def main() -> None:
     fetch.add_argument("--limit", type=int, default=10, help="每个源最多取几条")
     fetch.set_defaults(func=cmd_fetch)
 
-    daily = sub.add_parser("daily", help="每日任务：抓取 → 抽取 → 去重 → 聚类 → 摘要")
+    daily = sub.add_parser("daily", help="每日任务：抓取 → 抽取 → 去重 → 聚类 → 摘要 → 长文")
     daily.add_argument("--limit", type=int, default=10, help="每个源最多取几条")
     daily.add_argument("--extract-limit", type=int, default=60, help="本轮最多抽取多少篇正文")
+    daily.add_argument("--story-limit", type=int, default=8, help="本轮最多写几篇长文，0 表示不写")
+    daily.add_argument("--story-workers", type=int, default=2, help="长文并发数")
     daily.set_defaults(func=cmd_daily)
 
     report = sub.add_parser("report", help="查看最近的抓取记录")

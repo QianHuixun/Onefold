@@ -1,4 +1,17 @@
-import type { EventDetail, EventPage, Stats } from "./types";
+import type {
+  AskAnswer,
+  Claims,
+  Digest,
+  EntityBrief,
+  EntityDetail,
+  EventDetail,
+  EventPage,
+  ObservabilityData,
+  SourceRadar,
+  Stats,
+  TrendsData,
+  WeeklyDigest,
+} from "./types";
 
 export type SearchHit = {
   kind: "event" | "article";
@@ -41,6 +54,17 @@ export const fetchEvent = (id: number) =>
   STATIC_MODE
     ? getJSON<EventDetail>(DATA(`events/${id}.json`))
     : getJSON<EventDetail>(`/api/events/${id}`);
+
+/** 让后端在后台写这篇长文。静态模式没有后端，直接告诉调用方不可用。 */
+export async function requestStory(id: number, force = false) {
+  if (STATIC_MODE) return { state: "static" as const, event_id: id };
+  const res = await fetch(`/api/events/${id}/story${force ? "?force=true" : ""}`, {
+    method: "POST",
+  });
+  const data = (await res.json().catch(() => ({}))) as { detail?: string; state?: string };
+  if (!res.ok) throw new Error(data.detail ?? `生成请求失败 ${res.status}`);
+  return { state: (data.state ?? "started") as "ready" | "started" | "pending", event_id: id };
+}
 
 let searchIndex: SearchHit[] | null = null;
 
@@ -208,3 +232,90 @@ export const moveArticle = (token: string, eventId: number, articleId: number, t
     token,
     { method: "POST", body: { event_id: targetId } },
   );
+
+/** 每日简报：最新一期，没有就返回 null。 */
+export const fetchDigest = () =>
+  STATIC_MODE ? getJSON<Digest | null>(DATA("digest.json")) : getJSON<Digest | null>("/api/digest");
+
+export const triggerStoryBatch = (token: string, limit = 10, force = false) =>
+  adminRequest<{ started: boolean }>(`/api/admin/story?limit=${limit}&force=${force}`, token, {
+    method: "POST",
+  });
+
+export const triggerDigest = (token: string) =>
+  adminRequest<{ started: boolean }>("/api/admin/digest", token, { method: "POST" });
+
+
+/** 句级核查：静态模式从事件详情里读，线上走后端。 */
+export async function fetchClaims(id: number): Promise<Claims> {
+  if (STATIC_MODE) {
+    const detail = await getJSON<EventDetail>(DATA(`events/${id}.json`));
+    return (
+      detail.claims ?? { state: "missing", story_at: null, summary: {}, claims: [] }
+    );
+  }
+  return getJSON<Claims>(`/api/events/${id}/claims`);
+}
+
+export async function requestClaims(id: number, force = false) {
+  if (STATIC_MODE) return { state: "static" as const, event_id: id };
+  const res = await fetch(`/api/events/${id}/claims${force ? "?force=true" : ""}`, {
+    method: "POST",
+  });
+  const data = (await res.json().catch(() => ({}))) as { detail?: string; state?: string };
+  if (!res.ok) throw new Error(data.detail ?? `核查请求失败 ${res.status}`);
+  return { state: (data.state ?? "started") as "ready" | "started" | "pending", event_id: id };
+}
+
+
+export type AskTurn = { role: "user" | "assistant"; content: string };
+
+export async function askEvent(id: number, question: string, history: AskTurn[]): Promise<AskAnswer> {
+  if (STATIC_MODE) throw new Error("静态快照不支持追问");
+  const res = await fetch(`/api/events/${id}/ask`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ question, history }),
+  });
+  const data = (await res.json().catch(() => ({}))) as AskAnswer & { detail?: string };
+  if (!res.ok) throw new Error(data.detail ?? `追问失败 ${res.status}`);
+  return data;
+}
+
+export const triggerClaimsBatch = (token: string, limit = 5, force = false) =>
+  adminRequest<{ started: boolean }>(`/api/admin/claims?limit=${limit}&force=${force}`, token, {
+    method: "POST",
+  });
+
+export const fetchEntities = (limit = 30) =>
+  getJSON<(EntityBrief & { event_count: number })[]>(`/api/entities?limit=${limit}`);
+
+export const fetchEntity = (slug: string) =>
+  getJSON<EntityDetail>(`/api/entities/${encodeURIComponent(slug)}`);
+
+export const fetchWeekly = () => getJSON<WeeklyDigest | null>("/api/weekly");
+
+export const fetchTrends = (days = 7) => getJSON<TrendsData>(`/api/trends?days=${days}`);
+
+export const fetchSourceRadar = () => getJSON<SourceRadar[]>("/api/sources/radar");
+
+export async function annotateEventSources(id: number, force = false) {
+  const res = await fetch(`/api/events/${id}/annotate-sources${force ? "?force=true" : ""}`, {
+    method: "POST",
+  });
+  if (!res.ok) throw new Error(`标注失败 ${res.status}`);
+  return res.json() as Promise<{ status: string; updated: number }>;
+}
+
+export const fetchObservability = (token: string) =>
+  adminRequest<ObservabilityData>("/api/admin/observability", token);
+
+export const triggerEntitiesBatch = (token: string, limit = 30, force = false) =>
+  adminRequest<{ started: boolean }>(`/api/admin/entities?limit=${limit}&force=${force}`, token, {
+    method: "POST",
+  });
+
+export const triggerWeekly = (token: string, force = true) =>
+  adminRequest<{ started: boolean }>(`/api/admin/weekly?force=${force}`, token, {
+    method: "POST",
+  });

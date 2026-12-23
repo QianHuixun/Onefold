@@ -12,6 +12,12 @@ export default function Hero({ event, onOpen }: { event: EventItem; onOpen: (id:
         </span>
         <span className="sep" />
         <span className="tag">{event.topic_name}</span>
+        {event.has_story && <span className="ai-tag">AI 长文</span>}
+        {event.tracking_state === "ongoing" && (
+          <span className="track-tag">
+            进行中{event.update_count > 0 ? ` · ${event.update_count} 次更新` : ""}
+          </span>
+        )}
       </div>
       <h1>{event.title}</h1>
       <p>{event.summary}</p>
@@ -22,7 +28,7 @@ export default function Hero({ event, onOpen }: { event: EventItem; onOpen: (id:
         <span className="dot" />
         <span className="hero-srcs">{event.sources.join(" · ")}</span>
         <button className="hero-go" onClick={() => onOpen(event.id)}>
-          阅读事件 <span>→</span>
+          {event.has_story ? "读长文" : "阅读事件"} <span>→</span>
         </button>
       </div>
     </section>

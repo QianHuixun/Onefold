@@ -1,24 +1,35 @@
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
+import DigestCard from "../components/DigestCard";
 import Hero from "../components/Hero";
 import EventRow from "../components/EventRow";
 import IndexNav from "../components/IndexNav";
 import Rail from "../components/Rail";
-import { fetchEvents, fetchStats } from "../api";
-import { useEventFlags } from "../store";
-import type { EventItem, Stats } from "../types";
+import { fetchDigest, fetchEvents, fetchStats } from "../api";
+import { useEventFlags, useWatchlist } from "../store";
+import type { Digest, EventItem, Stats } from "../types";
 import { clock, dayKey, dayLabel, todayLabel } from "../time";
 
 type Props = { onTopicChange?: (slug: string) => void };
+
+function matchWatch(e: EventItem, keywords: string[]): string[] {
+  if (!keywords.length) return [];
+  const hay = `${e.title} ${e.summary} ${(e.entities ?? []).map((x) => x.name).join(" ")}`.toLowerCase();
+  return keywords.filter((kw) => hay.includes(kw.toLowerCase()));
+}
 
 export default function Home({ onTopicChange }: Props) {
   const { slug } = useParams();
   const navigate = useNavigate();
   const [events, setEvents] = useState<EventItem[]>([]);
   const [stats, setStats] = useState<Stats | null>(null);
+  const [digest, setDigest] = useState<Digest | null>(null);
   const [state, setState] = useState<"loading" | "ok" | "error">("loading");
-  const [feedFilter, setFeedFilter] = useState<"all" | "unread" | "starred">("all");
+  const [feedFilter, setFeedFilter] = useState<"all" | "unread" | "watch" | "starred">("all");
+  const [watchOpen, setWatchOpen] = useState(false);
+  const [watchDraft, setWatchDraft] = useState("");
   const { read, starred, markRead, toggleStar, exportStarred } = useEventFlags();
+  const { keywords, addKeyword, removeKeyword } = useWatchlist();
 
   useEffect(() => {
     let alive = true;
@@ -30,6 +41,7 @@ export default function Home({ onTopicChange }: Props) {
       })
       .catch(() => alive && setState("error"));
     fetchStats().then((s) => alive && setStats(s)).catch(() => undefined);
+    fetchDigest().then((d) => alive && setDigest(d)).catch(() => undefined);
     return () => {
       alive = false;
     };
@@ -58,9 +70,10 @@ export default function Home({ onTopicChange }: Props) {
 
   const visible = useMemo(() => {
     if (feedFilter === "unread") return scoped.filter((e) => !read.has(e.id));
+    if (feedFilter === "watch") return scoped.filter((e) => matchWatch(e, keywords).length > 0);
     if (feedFilter === "starred") return scoped.filter((e) => starred.has(e.id));
     return scoped;
-  }, [scoped, feedFilter, read, starred]);
+  }, [scoped, feedFilter, read, starred, keywords]);
 
   const hero = useMemo(
     () =>
@@ -96,6 +109,8 @@ export default function Home({ onTopicChange }: Props) {
 
   return (
     <>
+      {digest && !slug && feedFilter === "all" && <DigestCard digest={digest} />}
+
       {hero && (
         <Hero
           event={hero}
@@ -130,8 +145,14 @@ export default function Home({ onTopicChange }: Props) {
                 <button className={`ff ${feedFilter === "unread" ? "on" : ""}`} onClick={() => setFeedFilter("unread")}>
                   未读 <span className="n">{scoped.filter((e) => !read.has(e.id)).length}</span>
                 </button>
+                <button className={`ff ${feedFilter === "watch" ? "on" : ""}`} onClick={() => setFeedFilter("watch")}>
+                  关注 <span className="n">{scoped.filter((e) => matchWatch(e, keywords).length > 0).length}</span>
+                </button>
                 <button className={`ff ${feedFilter === "starred" ? "on" : ""}`} onClick={() => setFeedFilter("starred")}>
                   收藏 <span className="n">{starred.size}</span>
+                </button>
+                <button className={`ff ${watchOpen ? "on" : ""}`} onClick={() => setWatchOpen((v) => !v)}>
+                  雷达词 {keywords.length > 0 ? `(${keywords.length})` : ""}
                 </button>
                 {starred.size > 0 && (
                   <button className="ff export" onClick={exportStarred}>
@@ -139,6 +160,46 @@ export default function Home({ onTopicChange }: Props) {
                   </button>
                 )}
               </div>
+              {watchOpen && (
+                <div className="watch-bar">
+                  <div className="watch-input-row">
+                    <input
+                      value={watchDraft}
+                      onChange={(e) => setWatchDraft(e.target.value)}
+                      placeholder="输入关注词（如 DeepSeek、Agent、量子）回车添加"
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && watchDraft.trim()) {
+                          addKeyword(watchDraft);
+                          setWatchDraft("");
+                        }
+                      }}
+                    />
+                    <button
+                      className="ff"
+                      onClick={() => {
+                        if (watchDraft.trim()) {
+                          addKeyword(watchDraft);
+                          setWatchDraft("");
+                        }
+                      }}
+                    >
+                      添加
+                    </button>
+                  </div>
+                  {keywords.length > 0 && (
+                    <div className="watch-chips">
+                      {keywords.map((kw) => (
+                        <span key={kw} className="watch-chip">
+                          {kw}
+                          <button onClick={() => removeKeyword(kw)} aria-label={`移除 ${kw}`}>
+                            ×
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           </div>
 
@@ -151,6 +212,7 @@ export default function Home({ onTopicChange }: Props) {
                   event={e}
                   read={read.has(e.id)}
                   starred={starred.has(e.id)}
+                  matchedKeywords={matchWatch(e, keywords)}
                   onOpen={(id) => {
                     markRead(id);
                     navigate(`/e/${id}`);

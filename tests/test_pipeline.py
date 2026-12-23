@@ -5,13 +5,9 @@
 
 from __future__ import annotations
 
-import os
-import tempfile
 from datetime import UTC, datetime, timedelta
 
-os.environ["ONEFOLD_DB"] = tempfile.mktemp(suffix=".db")
-# 测试不打真实模型：置空后 config 的 setdefault 不会覆盖
-os.environ["ONEFOLD_LLM_API_KEY"] = ""
+# 数据库与模型密钥在 tests/conftest.py 里隔离，必须早于 app 模块导入
 
 from sqlmodel import Session, select  # noqa: E402
 
@@ -142,3 +138,193 @@ def test_cross_language_same_event_does_not_merge():
             select(ArticleEvent).where(ArticleEvent.similarity < 1)
         ).all()
         assert all(a.similarity < 1 for a in merged)
+
+
+# ── AI 长文 ────────────────────────────────────────────
+
+
+def test_story_clean_strips_banned_marks():
+    from app.pipeline.story import _clean_story
+
+    raw = (
+        "# 标题：英伟达回应调查\n\n"
+        "**第一段**——他说：好。\n\n"
+        "第二段，数据 10:30 没有被动。\n\n"
+        "本文由 AI 生成\n"
+    )
+    import re
+
+    cleaned = _clean_story(raw)
+    assert "：" not in cleaned
+    assert not re.search(r"(?<!\d):(?!\d)", cleaned)
+    assert "—" not in cleaned
+    assert "**" not in cleaned
+    assert "本文由 AI 生成" not in cleaned
+    assert "10:30" in cleaned
+    assert cleaned.count("\n\n") == 1
+
+
+def test_story_brief_rejects_unknown_sources():
+    from app.pipeline.story import _clean_disagreements, _clean_points
+
+    points = _clean_points(["英伟达市值蒸发约 4300 亿美元", "", 12, "字" * 100])
+    assert points == ["英伟达市值蒸发约 4300 亿美元"]
+
+    disagreements = _clean_disagreements(
+        [
+            {
+                "topic": "发布时间",
+                "claims": [
+                    {"source": "量子位", "claim": "十二月二日发布"},
+                    {"source": "InfoQ", "claim": "时间还没定"},
+                ],
+            },
+            {
+                "topic": "金额",
+                "claims": [
+                    {"source": "量子位", "claim": "一亿美元"},
+                    {"source": "编出来的源", "claim": "两亿美元"},
+                ],
+            },
+        ],
+        {"量子位", "InfoQ"},
+    )
+    assert len(disagreements) == 1
+    assert disagreements[0]["topic"] == "发布时间"
+
+
+def test_generate_story_persists_and_is_idempotent(monkeypatch):
+    from app import llm
+    from app.pipeline import story as story_mod
+
+    init_db()
+    with Session(engine) as session:
+        topic = Topic(slug="story-test", name="长文测试")
+        session.add(topic)
+        session.commit()
+        source = Source(topic_id=topic.id, name="测试来源", feed_url="https://example.com/s")
+        session.add(source)
+        session.commit()
+        event = Event(topic_id=topic.id, title="测试事件", article_count=2, source_count=1)
+        session.add(event)
+        session.commit()
+
+        for index in range(2):
+            body = (
+                "谷歌发布 Gemini 4 Carbon，推理成本下降四成，面向企业开放。"
+                "官方称新模型支持更长的上下文，工具调用也做了重构，价格随之下调。"
+            )
+            article = Article(
+                topic_id=topic.id,
+                source_id=source.id,
+                title=f"报道 {index}",
+                url=f"https://example.com/story-{index}",
+                url_hash=f"story-{index}",
+                content=body,
+                content_length=len(body),
+            )
+            session.add(article)
+            session.commit()
+            session.add(ArticleEvent(article_id=article.id, event_id=event.id, similarity=1.0 - index / 10))
+        session.commit()
+
+        calls = {"n": 0}
+
+        def fake_compose(job):
+            calls["n"] += 1
+            return story_mod.Story(
+                "谷歌发布了 Gemini 4 Carbon。\n\n推理成本下降四成。",
+                ["谷歌发布 Gemini 4 Carbon"],
+                [],
+                120,
+                80,
+            )
+
+        monkeypatch.setattr(llm, "available", lambda: True)
+        monkeypatch.setattr(story_mod, "_compose", fake_compose)
+
+        result = story_mod.generate_story(session, event)
+        session.refresh(event)
+        assert result["status"] == "ok"
+        assert event.story.startswith("谷歌发布了")
+        assert event.story_source
+        assert "120" in event.story_meta
+        assert event.story_at is not None
+
+        again = story_mod.generate_story(session, event)
+        assert again["status"] == "ready"
+        assert calls["n"] == 1  # 有长文就不再调用模型
+
+
+def test_story_out_reads_legacy_rows():
+    """老库里的行没有长文字段，接口也不能炸。"""
+    from app.api import story_out
+
+    empty = Event(topic_id=1, title="只有标题")
+    assert story_out(empty) is None
+
+    event = Event(
+        topic_id=1,
+        title="有长文",
+        story="第一段。",
+        story_source="deepseek-chat",
+        story_points='["要点一"]',
+        story_disagreements='[{"topic": "时间", "claims": [{"source": "甲", "claim": "今天"}]}]',
+        story_meta='{"cost": 0.01}',
+    )
+    parsed = story_out(event)
+    assert parsed is not None
+    assert parsed.body == "第一段。"
+    assert parsed.points == ["要点一"]
+    assert parsed.disagreements[0].topic == "时间"
+    assert parsed.reading_minutes == 1
+
+
+def test_generate_digest_is_idempotent(monkeypatch):
+    from app import llm
+    from app.models import Digest
+    from app.pipeline import digest as digest_mod
+
+    init_db()
+    with Session(engine) as session:
+        topic = Topic(slug="digest-test", name="简报测试")
+        session.add(topic)
+        session.commit()
+        event = Event(
+            topic_id=topic.id,
+            title="测试简报事件",
+            summary="一家公司发布了一款新产品，价格和上线时间都已公布。",
+            article_count=2,
+            source_count=1,
+            first_seen_at=datetime(2020, 1, 1, 12, 0, tzinfo=UTC),
+        )
+        session.add(event)
+        session.commit()
+
+        calls = {"n": 0}
+
+        def fake_chat(messages, **kwargs):
+            calls["n"] += 1
+            body = (
+                "一家公司发布了一款新产品。\n\n"
+                "价格和上线时间都已公布，渠道先覆盖两个城市。"
+                "公司没有说明后续会不会扩大范围，也没有给出销量目标。"
+                "这款产品从立项到发布用了十个月，团队规模不到二十人。"
+                "发布当天公司还公布了渠道合作方，首批门店在两个城市开放体验。"
+            )
+            return body, {"in": 100, "out": 50}
+
+        monkeypatch.setattr(llm, "available", lambda: True)
+        monkeypatch.setattr(llm, "chat", fake_chat)
+
+        result = digest_mod.generate_digest(session, "2020-01-01")
+        assert result["status"] == "ok"
+        assert result["events"] == 1
+
+        row = session.exec(select(Digest).where(Digest.day == "2020-01-01")).first()
+        assert row is not None and row.text.startswith("一家公司")
+        assert row.event_count == 1
+
+        again = digest_mod.generate_digest(session, "2020-01-01")
+        assert again["status"] == "ready"
+        assert calls["n"] == 1

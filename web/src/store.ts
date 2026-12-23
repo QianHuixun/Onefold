@@ -57,3 +57,64 @@ export function useEventFlags() {
 
   return { read, starred, markRead, toggleStar, exportStarred };
 }
+
+const WATCH_KEY = "onefold_watchlist";
+
+function loadStrings(key: string): string[] {
+  try {
+    const raw = localStorage.getItem(key);
+    const parsed: unknown = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string" && x.trim().length > 0) : [];
+  } catch {
+    return [];
+  }
+}
+
+/** 本地关注词雷达：匹配事件标题、摘要和实体名。 */
+export function useWatchlist() {
+  const [keywords, setKeywords] = useState<string[]>(() => loadStrings(WATCH_KEY));
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(WATCH_KEY, JSON.stringify(keywords));
+    } catch {
+      // ignore
+    }
+  }, [keywords]);
+
+  const addKeyword = useCallback((kw: string) => {
+    const cleaned = kw.trim();
+    if (!cleaned) return;
+    setKeywords((prev) =>
+      prev.some((x) => x.toLowerCase() === cleaned.toLowerCase()) ? prev : [...prev, cleaned],
+    );
+  }, []);
+
+  const removeKeyword = useCallback((kw: string) => {
+    setKeywords((prev) => prev.filter((x) => x !== kw));
+  }, []);
+
+  return { keywords, addKeyword, removeKeyword };
+}
+
+export function useEventNotes(eventId: number) {
+  const key = `onefold_notes_${eventId}`;
+  const [note, setNote] = useState<string>(() => {
+    try {
+      return localStorage.getItem(key) ?? "";
+    } catch {
+      return "";
+    }
+  });
+
+  useEffect(() => {
+    try {
+      if (note.trim()) localStorage.setItem(key, note);
+      else localStorage.removeItem(key);
+    } catch {
+      // ignore
+    }
+  }, [key, note]);
+
+  return { note, setNote };
+}

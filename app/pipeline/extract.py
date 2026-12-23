@@ -27,6 +27,9 @@ def fetch_text(url: str) -> str:
         follow_redirects=True,
     )
     resp.raise_for_status()
+    # 2G 机器上防一手超大页面：几十 MB 的 HTML 解析会顶到内存上限
+    if len(resp.content) > 5_000_000:
+        raise ValueError("页面超过 5MB，跳过")
     text = trafilatura.extract(
         resp.text, url=url, include_comments=False, include_tables=False
     )

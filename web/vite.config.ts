@@ -9,7 +9,11 @@ export default defineConfig(({ mode }) => {
     server: {
       host: "127.0.0.1",
       port: 5173,
-      proxy: { "/api": "http://127.0.0.1:8000" },
+      // 后端换端口时不用改代码：ONEFOLD_API_PROXY=http://127.0.0.1:8010 npm run dev
+      proxy: {
+        "/api": process.env.ONEFOLD_API_PROXY || "http://127.0.0.1:8000",
+        "/feed.xml": process.env.ONEFOLD_API_PROXY || "http://127.0.0.1:8000",
+      },
     },
   };
 });

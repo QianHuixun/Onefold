@@ -1,6 +1,6 @@
 # Onefold · 归一
 
-把多个来源里「同一件事」的报道合并成一个事件，每个事件配一句话摘要。
+把多个来源里「同一件事」的报道合并成一个事件，每个事件配一句话摘要，再用这几家报道写一篇能直接读完的 AI 长文。
 
 > Manifold reports, onefold story.
 
@@ -8,7 +8,7 @@
 
 前后端已在本地跑通，部署目标服务器待定（原先部署在公司机器上，已撤下）。
 
-M0 完成 · 前后端骨架跑通。首页已经从 `/api/events` 读真实数据，八个事件、二十个来源是种子数据。
+v0.3 · 事件详情默认是「AI 长文」，可切「事件进展」「来源对照」「追问」；长文可以逐句核查，追问的答案带原文引用。首页顶部有每日简报。
 产品需求见 [docs/PRD.md](docs/PRD.md)（Word 版：[docs/PRD.docx](docs/PRD.docx)）。
 
 ## 技术栈
@@ -50,6 +50,35 @@ cp .env.example .env      # 填 ONEFOLD_LLM_API_KEY
 .venv/bin/python -m app.cli summarize --force
 ```
 
+### AI 长文与每日简报
+
+一句话摘要之外，每个事件还能有一篇 500–1100 字的长文：由同一事件的多家报道写成，文末标明来源，读完不用再跳原文。写作规则放在 `app/prompts/story_system.md`（一套固定的中文写作规范，禁翻案腔、禁破折号、只许写材料里的事实），改这个文件就能调文风，不用动代码。
+
+```bash
+.venv/bin/python -m app.cli story --limit 10          # 给最近 10 个还没有长文的事件补写
+.venv/bin/python -m app.cli story --force --limit 3   # 重写 3 篇
+.venv/bin/python -m app.cli digest --day 2026-11-11   # 生成某天的首页简报
+```
+
+访客打开一个还没有长文的事件时，前端会 `POST` 一次按需生成，后端在后台写、页面轮询等正文出现。三道闸在 `.env` 里：`ONEFOLD_STORY_ONDEMAND` 总开关、`ONEFOLD_STORY_DAILY_LIMIT` 每天最多写多少篇、同一事件在写时不会重复调用。
+
+### 事件追踪、追问与核查
+
+同一事件又并进新报道时记一条更新，详情页的「事件进展」按时间倒序列出新增了什么。创建 6 小时后仍有新报道的事件标成「进行中」，7 天没有新报道自动结束。长文不会每次重写，只标记 `story_stale`，由每日任务或读者点「更新长文」触发。
+
+「追问」只读本事件的原文，答案带 `[S1]` 角标，点开回原文。材料里没有的会直说，不接通用聊天。公开接口按 IP 与全局两层限流；问题和回答落 `AskLog` 用于成本统计与评测，IP 只存哈希。
+
+长文工具栏的「核查这篇」会逐句对回原文，分「有直接依据 / 部分依据 / 没找到依据」三档；证据句子由后端按编号从原文取，模型不写引文，避免编造。长文重写后旧核查自动失效。
+
+```bash
+.venv/bin/python -m app.cli tracking-backfill       # 用历史文章补更新记录
+.venv/bin/python -m app.cli tracking-close          # 结束长期没更新的进行中事件
+.venv/bin/python -m app.cli claims --limit 5        # 给已有长文做句级核查
+.venv/bin/python -m app.cli story --stale --limit 5 # 重写有新报道的 stale 长文
+```
+
+分句、句库、召回、引文校验都在 `app/evidence.py`，三个功能共用。
+
 管道细节、阈值与已知局限见 [docs/pipeline.md](docs/pipeline.md)。
 
 每天 00:00 自动跑整条链路：
@@ -70,14 +99,14 @@ cp .env.example .env      # 填 ONEFOLD_LLM_API_KEY
 cd web && npm run build:static                              # 产出 web/dist
 ```
 
-静态模式下前端只读 JSON，管理页与实验台不可用，搜索降级为前端子串匹配。
+静态模式下前端只读 JSON，管理页与实验台不可用，搜索降级为前端子串匹配；事件进展与句级核查读快照，追问不可用。
 
 Vite 已把 `/api` 代理到 `127.0.0.1:8000`，前端不需要处理跨域。
 
 ## 目录
 
 ```
-app/        后端：models / api / cli / db
+app/        后端：models / api / cli / db / evidence（证据层）/ prompts（写作规则）
 web/        前端：React + Vite
 docs/       PRD（Markdown 为准，docx 为交付版）+ 管道说明
 tests/      管道测试（pytest）
@@ -91,7 +120,14 @@ data/       SQLite 与快照（不进版本库）
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/api/events` | 事件列表，支持 `topic` / `limit` / `offset` |
-| GET | `/api/events/{id}` | 事件详情，含多源文章与相似度 |
+| GET | `/api/events/{id}` | 事件详情，含多源文章、相似度、AI 长文、追踪字段 |
+| GET | `/api/events?scope=ongoing` | 只看进行中的事件 |
+| GET | `/api/events/{id}/updates` | 事件更新记录 |
+| POST | `/api/events/{id}/story` | 按需生成这篇长文（后台任务，前端轮询详情） |
+| GET | `/api/events/{id}/claims` | 读取句级核查结果 |
+| POST | `/api/events/{id}/claims` | 后台生成句级核查 |
+| POST | `/api/events/{id}/ask` | 就这件事追问，返回答案与引用 |
+| GET | `/api/digest` | 最新一期每日简报，没有则返回 `null` |
 | GET | `/api/topics` | 主题列表 |
 | GET | `/api/stats` | 事件数、来源数、最后更新时间 |
 | GET | `/api/search?q=` | 事件与文章检索（FTS5 + jieba 预分词） |
@@ -113,6 +149,14 @@ data/       SQLite 与快照（不进版本库）
 | GET | `/api/admin/eval/pairs` | 待标注的文章对 |
 | POST | `/api/admin/eval/pairs/{id}` | 提交标注 |
 | GET | `/api/admin/eval/metrics` | 阈值扫描与 P/R/F1 |
+| POST | `/api/admin/story` | 后台批量补写长文（`limit` / `force`） |
+| POST | `/api/admin/events/{id}/story` | 后台重写单个事件的长文 |
+| POST | `/api/admin/digest` | 后台生成某天简报（默认最近有事件的一天） |
+| POST | `/api/admin/claims` | 后台批量核查 |
+| POST | `/api/admin/tracking/backfill` | 回填事件更新记录 |
+| POST | `/api/admin/tracking/close` | 结束长期没更新的进行中事件 |
+| POST | `/api/admin/events/{id}/close` | 手动结束事件追踪 |
+| POST | `/api/admin/events/{id}/reopen` | 重新打开事件追踪 |
 
 ## 路由
 

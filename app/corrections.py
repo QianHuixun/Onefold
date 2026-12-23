@@ -89,6 +89,10 @@ def detach_article(event_id: int, article_id: int, session: Session = Depends(ge
 
     _recount(session, event)
     session.commit()
+
+    from .pipeline.tracking import record_correction
+
+    record_correction(session, event.id, "人工拆出 1 篇报道")
     return {"event_id": new_event.id, "detached": article_id}
 
 
@@ -125,6 +129,10 @@ def merge_event(event_id: int, payload: MergeIn, session: Session = Depends(get_
 
     remaining = _recount(session, target)
     session.commit()
+
+    from .pipeline.tracking import record_correction
+
+    record_correction(session, target.id, f"并入事件 #{event_id} 的 {moved} 篇报道")
     return {"target_id": target.id, "moved": moved, "articles": remaining}
 
 
@@ -156,6 +164,12 @@ def move_article(
     _recount(session, source)
     remaining = _recount(session, target)
     session.commit()
+
+    from .pipeline.tracking import record_correction
+
+    if source.article_count:
+        record_correction(session, source.id, "人工移出 1 篇报道")
+    record_correction(session, target.id, f"人工移入事件 #{event_id} 的 1 篇报道")
 
     # 源事件空了就删掉
     if source.article_count == 0:

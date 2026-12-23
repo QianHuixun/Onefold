@@ -6,10 +6,13 @@ import TopBar from "./components/TopBar";
 import { fetchTopics } from "./api";
 import AboutPage from "./pages/AboutPage";
 import AdminPage from "./pages/AdminPage";
+import EntityPage from "./pages/EntityPage";
 import EvalPage from "./pages/EvalPage";
 import EventPage from "./pages/EventPage";
 import Home from "./pages/Home";
+import RadarPage from "./pages/RadarPage";
 import SearchPage from "./pages/SearchPage";
+import TrendsPage from "./pages/TrendsPage";
 import type { SearchHit } from "./api";
 
 export default function App() {
@@ -76,6 +79,9 @@ export default function App() {
           <Route path="/" element={<Home onTopicChange={setActiveTopic} />} />
           <Route path="/topic/:slug" element={<Home onTopicChange={setActiveTopic} />} />
           <Route path="/e/:id" element={<EventPage />} />
+          <Route path="/entity/:slug" element={<EntityPage />} />
+          <Route path="/trends" element={<TrendsPage />} />
+          <Route path="/radar" element={<RadarPage />} />
           <Route path="/search" element={<SearchPage />} />
           <Route path="/about" element={<AboutPage />} />
           <Route path="/admin" element={<AdminPage />} />

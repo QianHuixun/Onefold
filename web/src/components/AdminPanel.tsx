@@ -3,12 +3,19 @@ import {
   createSource,
   deleteSource,
   fetchLogs,
+  fetchObservability,
   listSources,
+  triggerClaimsBatch,
+  triggerDigest,
+  triggerEntitiesBatch,
   triggerFetch,
+  triggerStoryBatch,
+  triggerWeekly,
   updateSource,
   type AdminSource,
   type FetchLogItem,
 } from "../api";
+import type { ObservabilityData } from "../types";
 import { shortTime } from "../time";
 
 const TOKEN_KEY = "onefold_admin_token";
@@ -21,6 +28,7 @@ export default function AdminPanel() {
   const [draft, setDraft] = useState(token);
   const [sources, setSources] = useState<AdminSource[]>([]);
   const [logs, setLogs] = useState<FetchLogItem[]>([]);
+  const [obs, setObs] = useState<ObservabilityData | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
@@ -35,9 +43,14 @@ export default function AdminPanel() {
       if (!t) return;
       setError("");
       try {
-        const [list, history] = await Promise.all([listSources(t), fetchLogs(t)]);
+        const [list, history, obsData] = await Promise.all([
+          listSources(t),
+          fetchLogs(t),
+          fetchObservability(t).catch(() => null),
+        ]);
         setSources(list);
         setLogs(history);
+        setObs(obsData);
       } catch (exc) {
         setError(exc instanceof Error ? exc.message : "加载失败");
       }
@@ -124,6 +137,41 @@ export default function AdminPanel() {
             disabled={busy}
           >
             立即抓取
+          </button>
+          <button
+            className="btn"
+            onClick={() => act(() => triggerStoryBatch(token), "已开始补写 10 篇长文，稍后回首页看")}
+            disabled={busy}
+          >
+            补写长文
+          </button>
+          <button
+            className="btn"
+            onClick={() => act(() => triggerDigest(token), "已开始生成每日简报")}
+            disabled={busy}
+          >
+            生成简报
+          </button>
+          <button
+            className="btn"
+            onClick={() => act(() => triggerClaimsBatch(token), "已开始核查 5 篇长文，稍后回事件页看")}
+            disabled={busy}
+          >
+            补写核查
+          </button>
+          <button
+            className="btn"
+            onClick={() => act(() => triggerEntitiesBatch(token), "已开始抽取核心实体")}
+            disabled={busy}
+          >
+            抽取实体
+          </button>
+          <button
+            className="btn"
+            onClick={() => act(() => triggerWeekly(token), "已开始生成本周风向")}
+            disabled={busy}
+          >
+            生成周报
           </button>
           <Link className="btn" to="/admin/eval">
             实验台
@@ -239,6 +287,70 @@ export default function AdminPanel() {
           </div>
         ))}
       </div>
+
+      {obs && (
+        <div className="admin-obs">
+          <div className="rail-title">可观测性与成本看板</div>
+          <div className="obs-kpis">
+            <div className="obs-kpi">
+              <div className="stat-num">¥{obs.llm_cost.total.toFixed(4)}</div>
+              <div className="stat-label">累计估算模型花费</div>
+            </div>
+            <div className="obs-kpi">
+              <div className="stat-num">
+                {obs.ask.total} / {Math.round(obs.ask.unanswered_rate * 100)}%
+              </div>
+              <div className="stat-label">追问总数 / 未命中率</div>
+            </div>
+            <div className="obs-kpi">
+              <div className="stat-num">{obs.claims.total}</div>
+              <div className="stat-label">已核查长文句数</div>
+            </div>
+          </div>
+
+          <div className="obs-grid">
+            <div className="obs-card">
+              <div className="sum-label">按模块花费拆解</div>
+              {obs.llm_cost.breakdown.map((item) => (
+                <div className="obs-row" key={item.module}>
+                  <span>{item.module}</span>
+                  <span className="mono dim">
+                    {item.tokens_in + item.tokens_out} tok · ¥{item.cost.toFixed(4)}
+                  </span>
+                </div>
+              ))}
+            </div>
+
+            <div className="obs-card">
+              <div className="sum-label">句级核查结果分布</div>
+              {Object.entries(obs.claims.distribution).length === 0 ? (
+                <p className="admin-hint">暂无核查记录</p>
+              ) : (
+                Object.entries(obs.claims.distribution).map(([status, count]) => (
+                  <div className="obs-row" key={status}>
+                    <span>{status}</span>
+                    <span className="mono dim">{count} 句</span>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+
+          {obs.ask.recent_unanswered.length > 0 && (
+            <div className="obs-card">
+              <div className="sum-label">最近未命中的追问（材料缺失线索）</div>
+              {obs.ask.recent_unanswered.map((item, idx) => (
+                <div className="obs-row" key={`${item.event_id}-${idx}`}>
+                  <Link to={`/e/${item.event_id}`} className="timeline-link">
+                    #{item.event_id} · {item.question}
+                  </Link>
+                  <span className="mono dim">{shortTime(item.created_at)}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
     </section>
   );
 }
